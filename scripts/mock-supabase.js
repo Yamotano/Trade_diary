@@ -3,7 +3,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 
-const tables = { accounts: [], cashflows: [], instruments: [], trades: [], journal: [] };
+const tables = { accounts: [], cashflows: [], instruments: [], trades: [], journal: [], assets: [], operations: [] };
 const counters = {};
 const users = new Map(); // email -> { id, password }
 const tokens = new Map(); // token -> userId
@@ -174,6 +174,7 @@ const server = http.createServer(async (req, res) => {
         if (table === 'accounts') {
           tables.trades = tables.trades.filter((t) => !ids.has(t.account_id));
           tables.cashflows = tables.cashflows.filter((c) => !ids.has(c.account_id));
+          tables.operations = tables.operations.filter((o) => !ids.has(o.account_id));
         }
         return json(res, 204);
       }

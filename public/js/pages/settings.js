@@ -80,9 +80,12 @@ async function importBackup(file) {
     const data = JSON.parse(text);
     const tables = ['accounts', 'instruments', 'trades', 'journal', 'cashflows'];
     for (const t of tables) if (!Array.isArray(data[t])) throw new Error(`В файле нет массива ${t}`);
+    // Копии до появления портфеля не содержат этих таблиц.
+    for (const t of ['assets', 'operations']) if (!Array.isArray(data[t])) data[t] = [];
+    const pos = data.assets.length ? `, ${data.assets.length} ${plural(data.assets.length, 'актив', 'актива', 'активов')} и ${data.operations.length} операций` : '';
     const ok = await confirmDialog({
       title: 'Восстановить из копии?',
-      text: `Текущие данные будут заменены: ${data.accounts.length} ${plural(data.accounts.length, 'счёт', 'счёта', 'счетов')}, ${data.trades.length} ${plural(data.trades.length, 'сделка', 'сделки', 'сделок')}, ${data.journal.length} записей дневника.`,
+      text: `Текущие данные будут заменены: ${data.accounts.length} ${plural(data.accounts.length, 'счёт', 'счёта', 'счетов')}, ${data.trades.length} ${plural(data.trades.length, 'сделка', 'сделки', 'сделок')}, ${data.journal.length} записей дневника${pos}.`,
       confirmText: 'Восстановить',
       danger: true,
     });
@@ -303,7 +306,7 @@ export function render(root) {
   root.querySelector('[data-demo]').addEventListener('click', async () => {
     const ok = await confirmDialog({
       title: 'Загрузить демо-данные?',
-      text: 'Текущие счета, сделки, дневник и пополнения будут заменены демонстрационным журналом на 5 месяцев.',
+      text: 'Текущие счета, сделки, дневник, пополнения, активы и операции портфеля будут заменены демонстрационными данными на 5 месяцев.',
       confirmText: 'Заменить демо',
       danger: true,
     });
@@ -318,7 +321,7 @@ export function render(root) {
   root.querySelector('[data-clear]').addEventListener('click', async () => {
     const ok = await confirmDialog({
       title: 'Очистить журнал?',
-      text: 'Будут удалены все сделки, пополнения и записи дневника текущего счёта. Инструменты и счёт сохранятся. Сделайте резервную копию заранее.',
+      text: 'Будут удалены все сделки, пополнения, операции портфеля и записи дневника. Инструменты, активы и счёт сохранятся. Сделайте резервную копию заранее.',
       confirmText: 'Очистить',
     });
     if (!ok) return;

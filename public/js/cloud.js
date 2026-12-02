@@ -242,6 +242,16 @@ export const cloud = {
     return out;
   },
 
+  /** Как selectAll, но возвращает null, если таблицы ещё нет в базе (миграция не выполнена). */
+  async optionalSelectAll(table, order = 'id.asc') {
+    try {
+      return await this.selectAll(table, order);
+    } catch (e) {
+      if (isMissingTable(e)) return null;
+      throw e;
+    }
+  },
+
   async insert(table, row) {
     const rows = await this.request(`/rest/v1/${table}`, {
       method: 'POST',
@@ -299,12 +309,14 @@ export const cloud = {
   },
 
   async load() {
-    let [accounts, cashflows, instruments, trades, journal] = await Promise.all([
+    let [accounts, cashflows, instruments, trades, journal, assets, operations] = await Promise.all([
       this.selectAll('accounts'),
       this.selectAll('cashflows', 'id.asc'),
       this.selectAll('instruments', 'symbol.asc'),
       this.selectAll('trades'),
       this.selectAll('journal', 'date.asc'),
+      this.optionalSelectAll('assets', 'symbol.asc'),
+      this.optionalSelectAll('operations', 'date.asc'),
     ]);
 
     if (!accounts.length) {
@@ -317,7 +329,11 @@ export const cloud = {
       await this.insertMany('instruments', DEFAULT_INSTRUMENTS);
       instruments = await this.selectAll('instruments', 'symbol.asc');
     }
-    return { accounts, cashflows, instruments, trades, journal };
+    const portfolioReady = assets !== null && operations !== null;
+    return {
+      accounts, cashflows, instruments, trades, journal,
+      assets: assets || [], operations: operations || [], portfolioReady,
+    };
   },
 
   async bulkTrades(rows) {
@@ -331,6 +347,7 @@ export const cloud = {
     await this.deleteAll('trades');
     await this.deleteAll('journal');
     await this.deleteAll('cashflows');
+    await this.optionalDeleteAll('operations');
     return { ok: true };
   },
 
@@ -343,13 +360,16 @@ export const cloud = {
     await this.deleteAll('trades');
     await this.deleteAll('journal');
     await this.deleteAll('cashflows');
+    await this.optionalDeleteAll('operations');
+    await this.optionalDeleteAll('assets');
     await this.deleteAll('accounts');
 
-    const account = await this.insert('accounts', {
-      name: 'Demo MOEX', broker: 'Брокер MOEX', currency: 'RUB', initial_balance: 200000,
-    });
     const start = new Date();
     start.setDate(start.getDate() - 150);
+    const account = await this.insert('accounts', {
+      name: 'Demo MOEX', broker: 'Брокер MOEX', currency: 'RUB', initial_balance: 200000,
+      created_at: new Date(start.getTime() - 3600e3).toISOString(),
+    });
     await this.insert('cashflows', {
       account_id: account.id, date: isoDay(start), amount: 50000, note: 'Пополнение счёта',
     });
@@ -361,7 +381,42 @@ export const cloud = {
     const { trades, journal } = buildDemo(account.id, instruments, new Date());
     await this.insertMany('trades', trades);
     if (journal.length) await this.insertMany('journal', journal);
+    await this.loadPortfolioDemo(account.id);
     return { accountId: account.id, trades: trades.length };
+  },
+
+  /** Наполняет портфель демо-данными. Молча выходит, если миграция не выполнена. */
+  async loadPortfolioDemo(accountId) {
+    const demo = buildPortfolioDemo();
+    try {
+      const inserted = [];
+      for (const asset of demo.assets) {
+        const row = await this.insert('assets', asset);
+        inserted.push({ symbol: asset.symbol, id: row?.id });
+      }
+      const bySymbol = new Map(inserted.map((a) => [a.symbol, a.id]));
+      const operations = demo.operations
+        .map((op) => {
+          const { symbol, ...rest } = op;
+          const assetId = bySymbol.get(symbol);
+          if (!assetId) return null;
+          return { ...rest, account_id: accountId, asset_id: assetId };
+        })
+        .filter(Boolean);
+      if (operations.length) await this.insertMany('operations', operations);
+      return { assets: inserted.length, operations: operations.length };
+    } catch (e) {
+      if (isMissingTable(e)) return { assets: 0, operations: 0, skipped: true };
+      throw e;
+    }
+  },
+
+  async optionalDeleteAll(table) {
+    try {
+      await this.deleteAll(table);
+    } catch (e) {
+      if (!isMissingTable(e)) throw e;
+    }
   },
 };
 
@@ -376,6 +431,14 @@ cloud.api = {
   clear: () => cloud.clear(),
   restore: () => Promise.reject(new Error('В облачной версии импорт JSON отключён — используйте CSV или локальную версию')),
 };
+
+/** Таблица ещё не создана в базе: миграция portfolio.sql не выполнена. */
+function isMissingTable(err) {
+  if (!err) return false;
+  if (err.status === 404) return true;
+  if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  return /does not exist|schema cache|relation .* not found/i.test(String(err.message || ''));
+}
 
 async function parseResponse(res) {
   const text = await res.text();
@@ -516,3 +579,67 @@ export function buildDemo(accountId, instruments, now, seed = 465) {
   }
   return { trades, journal };
 }
+
+// Демо-портфель MOEX: акции, ОФЗ, фонды. Общие данные для локального и облачного режима.
+// Операции ссылаются на актив по symbol — id проставляет вызывающая сторона.
+export function buildPortfolioDemo(now = new Date()) {
+  const day = (offset) => isoDay(new Date(now.getTime() - offset * 864e5));
+  const priceDay = day(0);
+
+  const assets = [
+    { symbol: 'SBER', name: 'Сбербанк', type: 'stock', currency: 'RUB', sector: 'Финансы', issuer: 'Сбербанк', current_price: 318.4, price_date: priceDay },
+    { symbol: 'GAZP', name: 'Газпром', type: 'stock', currency: 'RUB', sector: 'Нефть и газ', issuer: 'Газпром', current_price: 132.6, price_date: priceDay },
+    { symbol: 'LKOH', name: 'Лукойл', type: 'stock', currency: 'RUB', sector: 'Нефть и газ', issuer: 'Лукойл', current_price: 6842, price_date: priceDay },
+    { symbol: 'GMKN', name: 'Норникель', type: 'stock', currency: 'RUB', sector: 'Металлы', issuer: 'ГМК Норильский никель', current_price: 148.2, price_date: priceDay },
+    { symbol: 'MTSS', name: 'МТС', type: 'stock', currency: 'RUB', sector: 'Телеком', issuer: 'МТС', current_price: 268.9, price_date: priceDay },
+    { symbol: 'YDEX', name: 'Яндекс', type: 'stock', currency: 'RUB', sector: 'Технологии', issuer: 'Яндекс', current_price: 4125, price_date: priceDay },
+    {
+      symbol: 'SU26238RMFS4', name: 'ОФЗ 26238', type: 'bond', currency: 'RUB', sector: 'Облигации', issuer: 'Минфин РФ',
+      face_value: 1000, coupon_rate: 7.1, maturity_date: '2041-05-15', current_price: 624.5, price_date: priceDay,
+    },
+    {
+      symbol: 'SU26207RMFS9', name: 'ОФЗ 26207', type: 'bond', currency: 'RUB', sector: 'Облигации', issuer: 'Минфин РФ',
+      face_value: 1000, coupon_rate: 7.75, maturity_date: '2027-02-03', current_price: 985, price_date: priceDay,
+    },
+    { symbol: 'TMOS', name: 'Т-Инвестиции Индекс МосБиржи', type: 'fund', currency: 'RUB', sector: 'Фонды', issuer: 'Т-Инвестиции', current_price: 6.9, price_date: priceDay },
+    { symbol: 'SBMX', name: 'Сбер Индекс МосБиржи', type: 'fund', currency: 'RUB', sector: 'Фонды', issuer: 'Сбер', current_price: 12.9, price_date: priceDay },
+  ];
+
+  const buy = (offset, symbol, qty, price, fees = 0, note = '') => ({
+    symbol, type: 'buy', date: day(offset), qty, price,
+    amount: +(qty * price).toFixed(2), fees, currency: 'RUB', note,
+  });
+  const sell = (offset, symbol, qty, price, fees = 0, note = '') => ({
+    symbol, type: 'sell', date: day(offset), qty, price,
+    amount: +(qty * price).toFixed(2), fees, currency: 'RUB', note,
+  });
+  const income = (offset, symbol, type, amount, note = '') => ({
+    symbol, type, date: day(offset), qty: 0, price: 0, amount, fees: 0, currency: 'RUB', note,
+  });
+
+  const operations = [
+    buy(140, 'SBER', 100, 265.3, 3, 'Покупка по плану'),
+    buy(138, 'GAZP', 200, 118.4, 4),
+    buy(130, 'SU26238RMFS4', 20, 580.2, 5, 'Длинная ОФЗ под снижение ставки'),
+    buy(125, 'TMOS', 1500, 6.42, 2),
+    buy(110, 'LKOH', 5, 6420, 6),
+    income(96, 'SBER', 'dividend', 3350, 'Дивиденды за 2025 год'),
+    buy(88, 'GMKN', 40, 132.8, 3),
+    income(75, 'SU26238RMFS4', 'coupon', 355, 'Купон ОФЗ 26238'),
+    buy(70, 'SU26207RMFS9', 10, 1004, 3),
+    buy(62, 'MTSS', 60, 246.5, 3),
+    sell(55, 'SBER', 40, 291.6, 2, 'Фиксация части прибыли'),
+    buy(48, 'YDEX', 2, 3820, 5),
+    income(40, 'GAZP', 'dividend', 2040, 'Дивиденды за 2025 год'),
+    income(32, 'SU26238RMFS4', 'coupon', 355, 'Купон ОФЗ 26238'),
+    income(27, 'LKOH', 'dividend', 2490, 'Дивиденды за 2025 год'),
+    buy(21, 'SBMX', 400, 12.15, 2),
+    income(14, 'MTSS', 'dividend', 1590, 'Дивиденды за 2025 год'),
+    sell(9, 'GAZP', 80, 128.9, 2),
+    buy(5, 'SBER', 20, 312, 1, 'Докупка на откате'),
+    income(2, 'SU26207RMFS9', 'coupon', 193.75, 'Купон ОФЗ 26207'),
+  ];
+
+  return { assets, operations };
+}
+

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { buildDemo, DEFAULT_INSTRUMENTS } from './public/js/cloud.js';
+import { buildDemo, buildPortfolioDemo, DEFAULT_INSTRUMENTS } from './public/js/cloud.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, 'public');
@@ -42,6 +42,38 @@ CREATE TABLE IF NOT EXISTS instruments(
   margin REAL,
   fee REAL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS assets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  symbol TEXT NOT NULL UNIQUE,
+  name TEXT DEFAULT '',
+  type TEXT DEFAULT 'stock',
+  currency TEXT DEFAULT 'RUB',
+  sector TEXT DEFAULT '',
+  issuer TEXT DEFAULT '',
+  face_value REAL,
+  coupon_rate REAL,
+  maturity_date TEXT,
+  current_price REAL,
+  price_date TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS operations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  asset_id INTEGER REFERENCES assets(id) ON DELETE RESTRICT,
+  type TEXT NOT NULL DEFAULT 'buy',
+  date TEXT NOT NULL,
+  qty REAL DEFAULT 0,
+  price REAL DEFAULT 0,
+  amount REAL DEFAULT 0,
+  fees REAL DEFAULT 0,
+  currency TEXT DEFAULT 'RUB',
+  note TEXT DEFAULT '',
+  external_id TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_operations_account_date ON operations(account_id, date);
+CREATE INDEX IF NOT EXISTS idx_operations_asset ON operations(asset_id);
 CREATE TABLE IF NOT EXISTS trades(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -64,7 +96,8 @@ CREATE TABLE IF NOT EXISTS trades(
   emotion TEXT DEFAULT '',
   rating INTEGER,
   notes TEXT DEFAULT '',
-  screenshot TEXT DEFAULT ''
+  screenshot TEXT DEFAULT '',
+  external_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_trades_acc ON trades(account_id, exit_time);
 CREATE TABLE IF NOT EXISTS journal(
@@ -77,6 +110,16 @@ CREATE TABLE IF NOT EXISTS journal(
 );
 `);
 
+// Миграция для баз, созданных до импорта из брокера: внешний id сделки.
+{
+  const tradeCols = db.prepare('PRAGMA table_info(trades)').all().map((c) => c.name);
+  if (!tradeCols.includes('external_id')) db.exec('ALTER TABLE trades ADD COLUMN external_id TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_external ON trades(external_id)');
+  const opCols = db.prepare('PRAGMA table_info(operations)').all().map((c) => c.name);
+  if (!opCols.includes('external_id')) db.exec('ALTER TABLE operations ADD COLUMN external_id TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_external ON operations(external_id)');
+}
+
 // ---- описание таблиц: s - строка, n - число (nullable), i - целое
 const TABLES = {
   accounts: { cols: { name: 's', broker: 's', currency: 's', initial_balance: 'n' }, required: ['name'] },
@@ -85,11 +128,25 @@ const TABLES = {
     cols: { symbol: 's', name: 's', exchange: 's', type: 's', point_value: 'n', tick_size: 'n', margin: 'n', fee: 'n' },
     required: ['symbol', 'point_value'],
   },
+  assets: {
+    cols: {
+      symbol: 's', name: 's', type: 's', currency: 's', sector: 's', issuer: 's',
+      face_value: 'n', coupon_rate: 'n', maturity_date: 's', current_price: 'n', price_date: 's',
+    },
+    required: ['symbol'],
+  },
+  operations: {
+    cols: {
+      account_id: 'i', asset_id: 'i', type: 's', date: 's', qty: 'n', price: 'n',
+      amount: 'n', fees: 'n', currency: 's', note: 's', external_id: 's',
+    },
+    required: ['account_id', 'type', 'date'],
+  },
   trades: {
     cols: {
       account_id: 'i', symbol: 's', side: 's', qty: 'n', entry_price: 'n', exit_price: 'n', entry_time: 's', exit_time: 's',
       fees: 'n', funding: 'n', point_value: 'n', tick_size: 'n', stop_price: 'n', target_price: 'n', setup: 's', tags: 's',
-      mistakes: 's', emotion: 's', rating: 'i', notes: 's', screenshot: 's',
+      mistakes: 's', emotion: 's', rating: 'i', notes: 's', screenshot: 's', external_id: 's',
     },
     required: ['account_id', 'symbol', 'side', 'qty', 'entry_price', 'entry_time', 'point_value'],
   },
@@ -120,6 +177,8 @@ function clean(table, body, partial = false) {
       if (out[r] === null || out[r] === '' || out[r] === undefined) throw new HttpError(400, `Поле "${r}" обязательно`);
     }
   }
+  // Внешний id импорта: пустая строка ломала бы уникальный индекс, нужен NULL.
+  if (out.external_id === '') out.external_id = null;
   if (table === 'trades') {
     if (out.side && !['long', 'short'].includes(out.side)) throw new HttpError(400, 'side должен быть long или short');
     if (out.qty !== undefined && out.qty !== null && !(out.qty > 0)) throw new HttpError(400, 'Количество должно быть > 0');
@@ -140,6 +199,37 @@ function clean(table, body, partial = false) {
     if (out.symbol && !/^[A-Z0-9._-]{1,24}$/.test(out.symbol)) throw new HttpError(400, 'Некорректный тикер');
   }
   if (table === 'instruments' && out.symbol) out.symbol = out.symbol.toUpperCase();
+  if (table === 'assets') {
+    if (out.symbol) out.symbol = out.symbol.toUpperCase();
+    if (out.symbol && !/^[A-Z0-9._-]{1,24}$/.test(out.symbol)) throw new HttpError(400, 'Некорректный тикер');
+    if (out.type && !['stock', 'bond', 'fund', 'currency', 'other'].includes(out.type)) throw new HttpError(400, 'Неизвестный тип актива');
+    if (out.currency && !/^[A-Z]{3}$/.test(out.currency)) throw new HttpError(400, 'Валюта должна быть кодом из трёх букв');
+    for (const f of ['face_value', 'coupon_rate', 'current_price']) {
+      if (out[f] !== undefined && out[f] !== null && !(out[f] >= 0)) throw new HttpError(400, `Некорректное значение ${f}`);
+    }
+    for (const f of ['maturity_date', 'price_date']) {
+      if (out[f] && !/^\d{4}-\d{2}-\d{2}$/.test(out[f])) throw new HttpError(400, `Некорректная дата ${f}`);
+    }
+  }
+  if (table === 'operations') {
+    if (out.type && !['buy', 'sell', 'dividend', 'coupon', 'fee', 'tax', 'amortization', 'other'].includes(out.type)) {
+      throw new HttpError(400, 'Неизвестный тип операции');
+    }
+    if (out.date && !/^\d{4}-\d{2}-\d{2}$/.test(out.date)) throw new HttpError(400, 'Дата должна быть в формате YYYY-MM-DD');
+    for (const f of ['qty', 'price', 'amount', 'fees']) {
+      if (out[f] !== undefined && out[f] !== null && !(out[f] >= 0)) throw new HttpError(400, `Некорректное значение ${f}`);
+    }
+    if (['buy', 'sell'].includes(out.type)) {
+      if (!(out.qty > 0)) throw new HttpError(400, 'Количество должно быть > 0');
+      if (!(out.price > 0)) throw new HttpError(400, 'Цена должна быть > 0');
+      if (!out.asset_id) throw new HttpError(400, 'Выберите актив');
+    }
+    if (['dividend', 'coupon'].includes(out.type)) {
+      if (!out.asset_id) throw new HttpError(400, 'Выберите актив');
+      if (!(out.amount > 0)) throw new HttpError(400, 'Сумма дохода должна быть > 0');
+    }
+    if (out.currency && !/^[A-Z]{3}$/.test(out.currency)) throw new HttpError(400, 'Валюта должна быть кодом из трёх букв');
+  }
   if (table === 'accounts' && out.currency !== undefined) {
     if (!out.currency) out.currency = 'RUB';
     out.currency = String(out.currency).toUpperCase();
@@ -168,8 +258,12 @@ function update(table, id, row) {
 const getAll = (table) => db.prepare(`SELECT * FROM ${table} ORDER BY id`).all();
 const wrap = (fn) => { db.exec('BEGIN'); try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; } };
 
-function dbError(e) {
-  if (/FOREIGN KEY/i.test(e.message)) return new HttpError(400, 'Счёт не найден');
+function dbError(e, action = 'write') {
+  if (/FOREIGN KEY/i.test(e.message)) {
+    return action === 'delete'
+      ? new HttpError(400, 'Нельзя удалить: на запись ссылаются операции или сделки')
+      : new HttpError(400, 'Связанная запись не найдена: проверьте счёт и актив');
+  }
   if (/UNIQUE/i.test(e.message)) return new HttpError(409, 'Такая запись уже существует');
   return e;
 }
@@ -191,11 +285,13 @@ const fmtD = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate
 function seedDemo() {
   const instruments = getAll('instruments');
   return wrap(() => {
+    const start = new Date();
+    start.setDate(start.getDate() - 150);
     const accId = insert('accounts', {
       name: 'Demo MOEX', broker: 'Брокер MOEX', currency: 'RUB', initial_balance: 200000,
     });
-    const start = new Date();
-    start.setDate(start.getDate() - 150);
+    // Счёт демо-истории открыт раньше первой операции — иначе XIRR считается от неверной даты.
+    db.prepare('UPDATE accounts SET created_at=? WHERE id=?').run(`${fmtD(start)} 09:00:00`, accId);
     insert('cashflows', { account_id: accId, date: fmtD(start), amount: 50000, note: 'Пополнение счёта' });
     const mid = new Date(start.getTime() + 70 * 864e5);
     insert('cashflows', { account_id: accId, date: fmtD(mid), amount: -20000, note: 'Вывод прибыли' });
@@ -203,13 +299,21 @@ function seedDemo() {
     const { trades, journal } = buildDemo(accId, instruments, new Date(), 465);
     for (const t of trades) insert('trades', t);
     for (const j of journal) insert('journal', j);
-    return { accountId: accId, trades: trades.length };
+
+    const portfolio = buildPortfolioDemo();
+    const assetIds = new Map();
+    for (const asset of portfolio.assets) assetIds.set(asset.symbol, insert('assets', asset));
+    for (const op of portfolio.operations) {
+      const { symbol, ...rest } = op;
+      insert('operations', { ...rest, account_id: accId, asset_id: assetIds.get(symbol) });
+    }
+    return { accountId: accId, trades: trades.length, assets: portfolio.assets.length, operations: portfolio.operations.length };
   });
 }
 
 function resetDemoData() {
   wrap(() => {
-    db.exec('DELETE FROM trades; DELETE FROM journal; DELETE FROM cashflows; DELETE FROM accounts; DELETE FROM instruments;');
+    db.exec('DELETE FROM trades; DELETE FROM journal; DELETE FROM cashflows; DELETE FROM operations; DELETE FROM accounts; DELETE FROM assets; DELETE FROM instruments;');
   });
   seedInstruments();
   return seedDemo();
@@ -218,8 +322,28 @@ function resetDemoData() {
 const autoSeed = process.env.SEED_DEMO !== '0' && !db.prepare('SELECT COUNT(*) c FROM accounts').get().c;
 if (autoSeed) {
   const demo = seedDemo();
-  console.log(`Демо-данные: ${demo.trades} сделок`);
+  console.log(`Демо-данные: ${demo.trades} сделок, ${demo.assets} активов, ${demo.operations} операций`);
 }
+
+// Портфель для уже существующей демо-базы: только если активов ещё нет.
+function seedPortfolioIfEmpty() {
+  if (db.prepare('SELECT COUNT(*) c FROM assets').get().c) return null;
+  const demo = db.prepare("SELECT id FROM accounts WHERE name = 'Demo MOEX' ORDER BY id LIMIT 1").get();
+  if (!demo) return null;
+  const portfolio = buildPortfolioDemo();
+  return wrap(() => {
+    const assetIds = new Map();
+    for (const asset of portfolio.assets) assetIds.set(asset.symbol, insert('assets', asset));
+    for (const op of portfolio.operations) {
+      const { symbol, ...rest } = op;
+      insert('operations', { ...rest, account_id: demo.id, asset_id: assetIds.get(symbol) });
+    }
+    return { assets: portfolio.assets.length, operations: portfolio.operations.length };
+  });
+}
+
+const portfolioSeed = seedPortfolioIfEmpty();
+if (portfolioSeed) console.log(`Демо-портфель: ${portfolioSeed.assets} активов, ${portfolioSeed.operations} операций`);
 
 // ---- маршруты
 const json = (res, status, data) => {
@@ -248,11 +372,11 @@ async function api(req, res, url) {
   if (name === 'health' && method === 'GET') return json(res, 200, { ok: true, db: path.basename(DB_FILE) });
 
   if (name === 'data' && method === 'GET') {
-    return json(res, 200, Object.fromEntries(['accounts', 'cashflows', 'instruments', 'trades', 'journal'].map((t) => [t, getAll(t)])));
+    return json(res, 200, Object.fromEntries(['accounts', 'cashflows', 'instruments', 'trades', 'journal', 'assets', 'operations'].map((t) => [t, getAll(t)])));
   }
   if (name === 'data' && method === 'DELETE') {
     return json(res, 200, wrap(() => {
-      db.exec('DELETE FROM trades; DELETE FROM journal; DELETE FROM cashflows;');
+      db.exec('DELETE FROM trades; DELETE FROM journal; DELETE FROM cashflows; DELETE FROM operations;');
       return { ok: true };
     }));
   }
@@ -260,11 +384,19 @@ async function api(req, res, url) {
 
   if (name === 'restore' && method === 'POST') {
     const body = await readBody(req);
-    const tables = ['accounts', 'instruments', 'cashflows', 'trades', 'journal'];
+    const tables = ['accounts', 'instruments', 'cashflows', 'assets', 'operations', 'trades', 'journal'];
+    const required = ['accounts', 'instruments', 'cashflows', 'trades', 'journal'];
     const rows = {};
     for (const t of tables) {
-      if (!Array.isArray(body[t])) throw new HttpError(400, `Ожидается массив ${t}`);
-      rows[t] = body[t].map((r) => {
+      const source = body[t];
+      if (source === undefined) {
+        // Копии до появления портфеля приходят без assets/operations — это допустимо.
+        if (required.includes(t)) throw new HttpError(400, `Ожидается массив ${t}`);
+        rows[t] = [];
+        continue;
+      }
+      if (!Array.isArray(source)) throw new HttpError(400, `Ожидается массив ${t}`);
+      rows[t] = source.map((r) => {
         const row = clean(t, r);
         const id = Number(r.id);
         if (Number.isInteger(id) && id > 0) row.id = id; // сохраняем ссылки между таблицами
@@ -272,7 +404,7 @@ async function api(req, res, url) {
       });
     }
     return json(res, 200, wrap(() => {
-      db.exec('DELETE FROM trades; DELETE FROM journal; DELETE FROM cashflows; DELETE FROM accounts; DELETE FROM instruments;');
+      db.exec('DELETE FROM trades; DELETE FROM journal; DELETE FROM cashflows; DELETE FROM operations; DELETE FROM accounts; DELETE FROM assets; DELETE FROM instruments;');
       for (const t of tables) for (const r of rows[t]) insert(t, r);
       return Object.fromEntries(tables.map((t) => [t, rows[t].length]));
     }));
@@ -313,9 +445,11 @@ async function api(req, res, url) {
     catch (e) { throw dbError(e); }
   }
   if (method === 'DELETE' && id) {
-    const r = db.prepare(`DELETE FROM ${name} WHERE id=?`).run(id);
-    if (!r.changes) throw new HttpError(404, 'Не найдено');
-    return json(res, 200, { ok: true });
+    try {
+      const r = db.prepare(`DELETE FROM ${name} WHERE id=?`).run(id);
+      if (!r.changes) throw new HttpError(404, 'Не найдено');
+      return json(res, 200, { ok: true });
+    } catch (e) { throw dbError(e, 'delete'); }
   }
   throw new HttpError(405, 'Метод не поддерживается');
 }

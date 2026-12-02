@@ -642,3 +642,34 @@ body.auth-mode .view {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* ---------- Портфель ---------- */
+.pf-tabs { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.pf-tabs-actions { display: flex; align-items: center; gap: 6px; }
+.seg .seg-link {
+  border: 0; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;
+  padding: 5px 12px; border-radius: 7px; white-space: nowrap; text-decoration: none;
+  transition: background .12s, color .12s, box-shadow .12s;
+}
+.seg .seg-link:hover { color: var(--text); }
+.seg .seg-link.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(12, 32, 24, .09); }
+.pf-weight { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
+.pf-weight .bar-track { width: 52px; }
+.pf-weight span { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 36px; text-align: right; }
+.pf-sector .bar-row { grid-template-columns: 96px minmax(0, 1fr) 104px; }
+.pf-sector .bar-label { font-size: 11.5px; }
+.pf-sector .bar-val { font-size: 11px; }
+.new-asset-grid {
+  display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 10px;
+  background: var(--surface-2); border: 1px dashed var(--line-strong); border-radius: 10px; padding: 10px 12px;
+}
+@media (max-width: 640px) {
+  .new-asset-grid { grid-template-columns: 1fr; }
+  .pf-tabs-actions { width: 100%; }
+  .pf-tabs-actions .btn { flex: 1; }
+}
+
+@media (max-width: 900px) {
+  .mobile-nav a { min-width: 0; }
+  .mobile-nav a span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}

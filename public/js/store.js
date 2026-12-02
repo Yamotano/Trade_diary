@@ -1,6 +1,8 @@
 import { api } from './api.js';
 import { enrich, periodRange } from '../analytics.js';
 
+import { computePortfolio } from './portfolio.js';
+
 const LS_ACC = 'fd.accountId';
 const LS_PERIOD = 'fd.period';
 
@@ -30,10 +32,14 @@ export const store = {
   instruments: [],
   trades: [],
   journal: [],
+  assets: [],
+  operations: [],
+  portfolioReady: true,
   accountId: null,
   period: lsGet(LS_PERIOD) || '90d',
   loaded: false,
   error: null,
+  _portfolio: null,
 
   async load() {
     const data = await api.load();
@@ -42,6 +48,10 @@ export const store = {
     this.instruments = data.instruments;
     this.trades = data.trades.map(enrich);
     this.journal = data.journal;
+    this.assets = Array.isArray(data.assets) ? data.assets : [];
+    this.operations = Array.isArray(data.operations) ? data.operations : [];
+    this.portfolioReady = data.portfolioReady !== false;
+    this._portfolio = null;
     const saved = Number(lsGet(LS_ACC));
     if (!this.accounts.some((a) => a.id === this.accountId)) {
       this.accountId = this.accounts.some((a) => a.id === saved) ? saved : (this.accounts[0]?.id ?? null);
@@ -63,6 +73,34 @@ export const store = {
     return this.initial + cash + net;
   },
   get journalMap() { return Object.fromEntries(this.journal.map((j) => [j.date, j])); },
+
+  get accountOperations() { return this.operations.filter((o) => o.account_id === this.accountId); },
+
+  /** Актив по id или тикеру. */
+  asset(idOrSymbol) {
+    if (idOrSymbol == null) return null;
+    return this.assets.find((a) => a.id === Number(idOrSymbol))
+      || this.assets.find((a) => a.symbol === String(idOrSymbol).toUpperCase())
+      || null;
+  },
+
+  /** Портфель текущего счёта: расчёт кэшируется до следующей загрузки данных. */
+  portfolio(today = new Date()) {
+    const prices = this.assets.reduce((s, a) => s + (Number(a.current_price) || 0), 0).toFixed(2);
+    const lastOp = this.operations.reduce((m, o) => Math.max(m, Number(o.id) || 0), 0);
+    const key = `${this.accountId}|${this.cashflows.length}|${this.operations.length}|${lastOp}|${this.assets.length}|${prices}`;
+    if (this._portfolio && this._portfolio.key === key) return this._portfolio.value;
+    const value = computePortfolio({
+      account: this.account,
+      cashflows: this.accountCashflows,
+      assets: this.assets,
+      operations: this.accountOperations,
+      futuresNet: this.accountTrades.reduce((s, t) => s + (t.closed ? t.net : 0), 0),
+      today,
+    });
+    this._portfolio = { key, value };
+    return value;
+  },
 
   setAccount(id) {
     this.accountId = Number(id);

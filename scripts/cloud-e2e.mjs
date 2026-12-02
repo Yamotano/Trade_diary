@@ -151,7 +151,22 @@ await shot('cloud-dashboard.png');
 const accounts = await mockRows('accounts');
 const trades = await mockRows('trades');
 const journal = await mockRows('journal');
-console.log('after demo', { accounts: accounts.length, trades: trades.length, journal: journal.length, account: accounts[0]?.name });
+const assets = await mockRows('assets');
+const operations = await mockRows('operations');
+console.log('after demo', {
+  accounts: accounts.length, trades: trades.length, journal: journal.length,
+  assets: assets.length, operations: operations.length, account: accounts[0]?.name,
+});
+
+// ---- портфель ----
+await evaluate('location.hash = "#/portfolio"');
+if (!await waitFor('!!document.querySelector(".kpis")', 15000)) throw new Error('Портфель не отрисовался');
+await sleep(500);
+await shot('cloud-portfolio.png');
+const total = await evaluate('document.querySelector(".kpi .kpi-value")?.textContent || ""');
+console.log('portfolio total', total);
+if (!/₽/.test(total)) throw new Error('В портфеле нет стоимости');
+if (assets.length !== 10 || operations.length !== 20) throw new Error('Демо-портфель не загрузился в облако');
 
 // ---- upsert дневника ----
 await evaluate('location.hash = "#/journal"');
@@ -180,7 +195,7 @@ console.log('logout ok');
 await shot('cloud-auth-after-logout.png');
 
 console.log('console errors:', JSON.stringify(errors, null, 2));
-console.log('RESULT', JSON.stringify({ ok: errors.length === 0 && trades.length > 100, accounts: accounts.length, trades: trades.length }));
+console.log('RESULT', JSON.stringify({ ok: errors.length === 0 && trades.length > 100, accounts: accounts.length, trades: trades.length, assets: assets.length, operations: operations.length }));
 
 ws.close();
 edge.kill();

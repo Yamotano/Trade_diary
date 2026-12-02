@@ -1,10 +1,12 @@
 import { store, PERIODS, PERIOD_LABELS } from './store.js';
 import { icon, toast } from './components.js';
-import { plural } from './format.js';
+import { plural, money } from './format.js';
 import { cloud } from './cloud.js';
 import { renderAuth, renderSetup } from './auth.js';
 import { openTradeForm } from './trade-form.js';
+import { openOperationForm } from './portfolio-forms.js';
 import * as dashboard from './pages/dashboard.js';
+import * as portfolio from './pages/portfolio.js';
 import * as trades from './pages/trades.js';
 import * as analytics from './pages/analytics.js';
 import * as journal from './pages/journal.js';
@@ -13,6 +15,7 @@ import * as settings from './pages/settings.js';
 
 const NAV = [
   ['dashboard', 'Дашборд', 'dashboard'],
+  ['portfolio', 'Портфель', 'briefcase'],
   ['trades', 'Сделки', 'trades'],
   ['analytics', 'Аналитика', 'analytics'],
   ['journal', 'Дневник', 'journal'],
@@ -22,6 +25,15 @@ const NAV = [
 
 const ROUTES = {
   dashboard: { title: 'Дашборд', page: dashboard, sub: () => `${subAccount()} · ${periodLabel()}` },
+  portfolio: {
+    title: 'Портфель',
+    page: portfolio,
+    sub: () => {
+      const p = store.portfolio();
+      const n = new Set(store.accountOperations.map((o) => Number(o.asset_id)).filter(Boolean)).size;
+      return `${n} ${plural(n, 'бумага', 'бумаги', 'бумаг')} · ${money(p.totalValue, store.currency)}`;
+    },
+  },
   trades: { title: 'Сделки', page: trades, sub: () => `Журнал сделок${subAccount() ? ` · ${subAccount()}` : ''}` },
   analytics: { title: 'Аналитика', page: analytics, sub: () => `Статистика и поведение · ${periodLabel()}` },
   journal: { title: 'Дневник', page: journal, sub: () => 'План, разбор дня и психология' },
@@ -147,9 +159,12 @@ function actionsHtml(route) {
   const period = ['dashboard', 'analytics'].includes(route)
     ? `<div class="seg" id="periodSeg" role="group" aria-label="Период">${PERIODS.map((p) => `<button data-period="${p.key}" class="${store.period === p.key ? 'active' : ''}">${p.label}</button>`).join('')}</div>`
     : '';
+  const primary = route === 'portfolio'
+    ? `<button class="btn btn-primary" data-new-op>${icon('plus')} Новая операция</button>`
+    : `<button class="btn btn-primary" data-new-trade>${icon('plus')} Новая сделка</button>`;
   return `${period}
     <button class="btn btn-icon" data-theme-toggle title="Сменить тему" aria-label="Сменить тему">${icon(themeIcon())}</button>
-    <button class="btn btn-primary" data-new-trade>${icon('plus')} Новая сделка</button>`;
+    ${primary}`;
 }
 
 function bindActions() {
@@ -161,6 +176,7 @@ function bindActions() {
   });
   el.actions.querySelector('[data-theme-toggle]')?.addEventListener('click', toggleTheme);
   el.actions.querySelector('[data-new-trade]')?.addEventListener('click', () => openTradeForm());
+  el.actions.querySelector('[data-new-op]')?.addEventListener('click', () => openOperationForm());
 }
 
 function toggleTheme() {
@@ -317,7 +333,7 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     const route = currentRoute();
-    if (!document.querySelector('.modal-overlay') && (route === 'dashboard' || route === 'analytics')) renderRoute();
+    if (!document.querySelector('.modal-overlay') && ['dashboard', 'analytics', 'portfolio'].includes(route)) renderRoute();
   }, 220);
 });
 

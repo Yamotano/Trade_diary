@@ -1,7 +1,7 @@
 {
   "name": "futures-journal",
   "version": "1.0.0",
-  "description": "Дневник трейдера фьючерсами MOEX: сделки, статистика, кривая капитала, календарь P&L, журнал",
+  "description": "Дневник трейдера фьючерсами MOEX и инвестиционный портфель: сделки, статистика, кривая капитала, календарь P&L, журнал, акции, облигации, дивиденды и XIRR",
   "type": "module",
   "main": "server.js",
   "scripts": {
@@ -9,7 +9,10 @@
     "dev": "node --watch server.js",
     "test": "node --test",
     "test:cloud": "node scripts/cloud-e2e.mjs",
-    "mock": "node scripts/mock-supabase.js"
+    "mock": "node scripts/mock-supabase.js",
+    "finam:check": "node --env-file=.env scripts/finam-check.mjs",
+    "finam:sync": "node --env-file=.env scripts/finam-sync.mjs",
+    "finam:write": "node --env-file=.env scripts/finam-sync.mjs --write"
   },
   "engines": { "node": ">=24" }
 }

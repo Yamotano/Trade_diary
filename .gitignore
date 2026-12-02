@@ -1,0 +1,8 @@
+node_modules/
+data/
+_shots/
+_edge*/
+*.log
+.DS_Store
+.env
+finam-sample.json
